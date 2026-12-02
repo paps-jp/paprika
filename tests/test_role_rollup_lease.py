@@ -207,3 +207,100 @@ async def test_nightly_review_without_redis_still_runs(hub, monkeypatch):
 
     await _nightly_review.run_once()
     assert started == ["hub-a"]
+
+
+# ---------------------------------------------------------------------------
+# A pass that outlasts the lease's TTL
+# ---------------------------------------------------------------------------
+#
+# The TTL is 270 s. A pass on prod took 140-330 s on 2026-12-03, so with a
+# fixed TTL a second hub would start while the first was still counting. The
+# running hub renews the lease instead.
+
+@pytest.fixture
+def slow_rollup(monkeypatch):
+    """A pass that takes ``slow_rollup.seconds`` and renews every 20 ms."""
+    import asyncio
+
+    class _Slow:
+        seconds = 0.3
+        passes: list[str] = []
+
+    slow = _Slow()
+    slow.passes = []
+
+    async def _count(pool):
+        return 5
+
+    async def _incremental(pool, lookback_min=30):
+        slow.passes.append(config.hub_id)
+        await asyncio.sleep(slow.seconds)
+        return 7
+
+    monkeypatch.setattr(state, "mariadb_pool", object(), raising=False)
+    monkeypatch.setattr(mariadb, "host_template_roles_count", _count)
+    monkeypatch.setattr(_role_rollup, "refresh_incremental", _incremental)
+    monkeypatch.setattr(_role_rollup, "_LEASE_RENEW_S", 0.02)
+    return slow
+
+
+async def test_a_running_pass_renews_its_lease(hub, slow_rollup):
+    import asyncio
+    r = hub(_Redis())
+
+    assert await _role_rollup.run_once() == 7
+
+    assert r.expire_calls, "a pass longer than the renew period never renewed"
+    assert set(r.expire_calls) == {
+        (_role_rollup._LEASE_KEY, _role_rollup._LEASE_TTL_S)
+    }
+    # Renewal stops with the pass; after that the lease just runs out, which
+    # is what spaces the fleet's passes apart.
+    n = len(r.expire_calls)
+    await asyncio.sleep(0.1)
+    assert len(r.expire_calls) == n
+    assert r.kv[_role_rollup._LEASE_KEY] == "hub-a"
+
+
+async def test_a_lease_another_hub_now_holds_is_not_renewed(hub, slow_rollup):
+    """If ours lapsed mid-pass (Redis unreachable past the TTL) and another
+    hub took it, extending it would stretch THEIR lease by our clock."""
+    import asyncio
+    r = hub(_Redis())
+
+    task = asyncio.create_task(_role_rollup.run_once())
+    await asyncio.sleep(0)          # hub-a takes the lease and starts
+    r.lapse(_role_rollup._LEASE_KEY)
+    await r.set(_role_rollup._LEASE_KEY, "hub-b", ex=270, nx=True)
+
+    assert await task == 7          # the pass itself still finishes
+    assert r.expire_calls == []
+    assert r.kv[_role_rollup._LEASE_KEY] == "hub-b"
+
+
+async def test_a_stuck_pass_stops_renewing(hub, slow_rollup, monkeypatch):
+    """One hub with a query that never returns must not hold the lease --
+    and so the whole fleet's rollup -- until someone restarts it."""
+    r = hub(_Redis())
+    monkeypatch.setattr(_role_rollup, "_LEASE_MAX_HOLD_S", 0.05)
+    slow_rollup.seconds = 0.5       # ~25 renew periods
+
+    assert await _role_rollup.run_once() == 7
+    assert len(r.expire_calls) <= 4, r.expire_calls
+
+
+async def test_no_keeper_without_redis(hub, slow_rollup, monkeypatch):
+    hub(None)
+    monkeypatch.setattr(_pull_queue.state, "redis", None, raising=False)
+    slow_rollup.seconds = 0.05
+
+    assert await _role_rollup.run_once() == 7
+    assert slow_rollup.passes == ["hub-a"]
+
+
+def test_lease_timing_holds_together():
+    """Renewal must come round well inside the TTL, and the TTL must stay
+    under the interval (else the tick after a pass always finds it taken)."""
+    assert _role_rollup._LEASE_RENEW_S * 2 < _role_rollup._LEASE_TTL_S
+    assert _role_rollup._LEASE_TTL_S < _role_rollup._INTERVAL_S
+    assert _role_rollup._LEASE_MAX_HOLD_S > _role_rollup._LEASE_TTL_S

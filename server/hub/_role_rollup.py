@@ -60,10 +60,25 @@ _LOOKBACK_MIN = int(os.environ.get("PAPRIKA_ROLE_ROLLUP_LOOKBACK_MIN") or 30)
 _BATCH = 2000
 
 _LEASE_KEY = "paprika:role_rollup:lock"
-# Must outlive a pass (~15s measured) so two hubs can't overlap, but expire
-# BEFORE the next tick -- a TTL longer than the interval makes every hub lose
-# the NX race on the following tick, so half the ticks silently no-op.
+# Expires BEFORE the next tick -- a TTL longer than the interval makes every
+# hub lose the NX race on the following tick, so half the ticks silently no-op.
+#
+# It does NOT have to outlive a pass any more. It used to be sized for one
+# (~15s when this was written), but a pass on prod now takes 140-330s
+# (2026-12-03: 91M rows, ~860 hosts touched per window), which straddles this
+# TTL -- a second hub would start while the first was still counting. So the
+# hub that is running renews the lease instead (``_keep_lease``), and the TTL
+# only decides how long the fleet waits after a pass before the next one:
+# the lease lapses ``_LEASE_TTL_S`` after its last renewal. A 300s pass gives
+# one pass roughly every 9 minutes, fleet-wide.
 _LEASE_TTL_S = max(60, int(_INTERVAL_S) - 30)
+# Three chances to renew before the lease would lapse under a running pass.
+_LEASE_RENEW_S = max(5.0, _LEASE_TTL_S / 3.0)
+# A pass that has run this long is treated as stuck: stop renewing and let
+# another hub take over, rather than have one hung query freeze the rollup for
+# the whole fleet until that hub restarts. Past the lookback window a single
+# pass no longer covers the rows it would miss anyway.
+_LEASE_MAX_HOLD_S = max(2 * _INTERVAL_S, _LOOKBACK_MIN * 60.0)
 
 _ENABLED = (os.environ.get("PAPRIKA_ROLE_ROLLUP", "1") or "1").strip().lower() not in (
     "0", "false", "no", "off",
@@ -101,6 +116,43 @@ async def _try_acquire_lease() -> bool:
     except Exception as e:
         log.info("[role-rollup] lease check failed (assume taken): %s", e)
         return False
+
+
+async def _keep_lease(redis, token: str) -> None:
+    """Push the lease's expiry back out while this hub's pass is running.
+
+    Runs beside the pass and is cancelled when it ends. Renews only a lease
+    that still carries our name: if it lapsed anyway (Redis unreachable for
+    longer than the TTL) and another hub took it, that hub owns it now and
+    extending it for them would be wrong. Gives up after
+    ``_LEASE_MAX_HOLD_S`` so a pass that never returns cannot hold the lease
+    forever."""
+    t0 = time.monotonic()
+    while True:
+        await asyncio.sleep(_LEASE_RENEW_S)
+        held = time.monotonic() - t0
+        if held >= _LEASE_MAX_HOLD_S:
+            log.warning(
+                "[role-rollup] pass still running after %.0fs; no longer "
+                "renewing the lease, another hub may start one", held,
+            )
+            return
+        try:
+            holder = await redis.get(_LEASE_KEY)
+            if isinstance(holder, bytes):
+                holder = holder.decode("utf-8", "replace")
+            if holder != token:
+                log.info(
+                    "[role-rollup] lease is no longer ours (holder=%s); "
+                    "not renewing", holder,
+                )
+                return
+            await redis.expire(_LEASE_KEY, _LEASE_TTL_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # Try again next round: two more chances before it lapses.
+            log.info("[role-rollup] lease renew failed: %s", e)
 
 
 def _build_rows(
@@ -205,18 +257,29 @@ async def run_once() -> int:
         return 0
     if not await _try_acquire_lease():
         return 0
+    redis = _redis()
+    keeper = (
+        asyncio.create_task(_keep_lease(redis, _hub_id()))
+        if redis is not None else None
+    )
     try:
-        existing = await host_template_roles_count(pool)
-    except Exception as e:
-        log.info("[role-rollup] count failed: %s: %s", type(e).__name__, e)
-        return 0
-    try:
-        if existing == 0:
-            return await build_full(pool)
-        return await refresh_incremental(pool)
-    except Exception as e:
-        log.warning("[role-rollup] pass failed: %s: %s", type(e).__name__, e)
-        return 0
+        try:
+            existing = await host_template_roles_count(pool)
+        except Exception as e:
+            log.info("[role-rollup] count failed: %s: %s", type(e).__name__, e)
+            return 0
+        try:
+            if existing == 0:
+                return await build_full(pool)
+            return await refresh_incremental(pool)
+        except Exception as e:
+            log.warning("[role-rollup] pass failed: %s: %s", type(e).__name__, e)
+            return 0
+    finally:
+        # The lease is left to lapse on its own -- see _LEASE_TTL_S.
+        if keeper is not None:
+            keeper.cancel()
+            await asyncio.gather(keeper, return_exceptions=True)
 
 
 async def scheduler_loop() -> None:
