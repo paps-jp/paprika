@@ -70,15 +70,34 @@ _ENABLED = (os.environ.get("PAPRIKA_ROLE_ROLLUP", "1") or "1").strip().lower() n
 )
 
 
-async def _try_acquire_lease(state) -> bool:
+def _redis():
+    """The hub's async Redis client, or None on a hub that has no Redis.
+
+    NOT ``state.redis`` -- that attribute does not exist (see
+    ``_pull_queue._redis``). This module read it from 2026-08-15 until
+    2026-12-03, always got None, took None to mean "single hub, no
+    coordination needed", and so every hub ran every pass: 20 hubs each
+    recounting the same ~860 hosts, ~9.5 cores of the shared MariaDB around
+    the clock, and on 2026-12-02 the 20 simultaneous table scans stalled
+    purge long enough to stop another project's queue for 90 minutes."""
+    from server.hub._pull_queue import _redis as _hub_redis
+    return _hub_redis()
+
+
+def _hub_id() -> str:
+    """This hub's name. It lives on ``config``; ``state`` has no ``hub_id``."""
+    from server.hub._state import config
+    return str(getattr(config, "hub_id", "") or "") or "hub-?"
+
+
+async def _try_acquire_lease() -> bool:
     """Cross-hub lease so only ONE hub runs a pass. No redis (single-hub dev)
     means no coordination needed -- just run."""
-    redis = getattr(state, "redis", None)
+    redis = _redis()
     if redis is None:
         return True
-    hub_id = str(getattr(state, "hub_id", "")) or "hub-?"
     try:
-        return bool(await redis.set(_LEASE_KEY, hub_id, ex=_LEASE_TTL_S, nx=True))
+        return bool(await redis.set(_LEASE_KEY, _hub_id(), ex=_LEASE_TTL_S, nx=True))
     except Exception as e:
         log.info("[role-rollup] lease check failed (assume taken): %s", e)
         return False
@@ -184,7 +203,7 @@ async def run_once() -> int:
     pool = getattr(state, "mariadb_pool", None)
     if pool is None:
         return 0
-    if not await _try_acquire_lease(state):
+    if not await _try_acquire_lease():
         return 0
     try:
         existing = await host_template_roles_count(pool)

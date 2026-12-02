@@ -275,18 +275,24 @@ async def _ask_llm_for_digest(sig: dict, existing: str, target) -> str | None:
     return raw or None
 
 
-async def _try_acquire_lease(state, day_str: str) -> bool:
+async def _try_acquire_lease(day_str: str) -> bool:
     """Best-effort cross-hub lease so only ONE hub runs the pass per day.
     Returns True iff we got the lease.
 
-    Uses the existing redis connection (state.redis). When redis isn't
-    configured we just say "yes" -- single-hub deployments don't need
-    coordination, and multi-hub installs should have redis."""
-    redis = getattr(state, "redis", None)
+    The client comes from ``_pull_queue._redis()`` and the hub's name from
+    ``config`` -- ``state`` has neither a ``redis`` nor a ``hub_id``
+    attribute. Reading them from ``state`` (as this did until 2026-12-03)
+    always yielded None, which the next line turns into "yes", so every hub
+    would have run the pass. When redis really isn't configured we just say
+    "yes" -- single-hub deployments don't need coordination, and multi-hub
+    installs should have redis."""
+    from server.hub._pull_queue import _redis
+    from server.hub._state import config
+    redis = _redis()
     if redis is None:
         return True
     key = _LEASE_KEY_PREFIX + day_str
-    hub_id = str(getattr(state, "hub_id", "")) or "hub-?"
+    hub_id = str(getattr(config, "hub_id", "") or "") or "hub-?"
     try:
         ok = await redis.set(key, hub_id, ex=_LEASE_TTL_S, nx=True)
         return bool(ok)
@@ -334,7 +340,7 @@ async def run_once() -> dict:
 
     # Cross-hub lease.
     day_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    have_lease = await _try_acquire_lease(state, day_str)
+    have_lease = await _try_acquire_lease(day_str)
     if not have_lease:
         _log.info("[nightly-review] another hub holds the day's lease; skipping")
         return stats
