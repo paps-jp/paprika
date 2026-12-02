@@ -163,6 +163,11 @@ _TABLES: list[tuple[str, str]] = [
     # rolling window). Distinct from ``visited_urls`` (walker-only dedup):
     # this is written by EVERY job completion, not just pap.walk(), so it
     # captures the full URL set the fleet has seen on each host.
+    #
+    # idx_last_seen serves _role_rollup's "what changed in the last N minutes"
+    # scan (host_template_changed_pairs), which has no host to lead with. An
+    # EXISTING table does not get it from a hub start -- see
+    # _HAND_BUILT_INDEXES.
     (
         "host_url_history",
         """
@@ -177,7 +182,8 @@ _TABLES: list[tuple[str, str]] = [
             last_seen_at   DATETIME(3)  DEFAULT CURRENT_TIMESTAMP(3),
             PRIMARY KEY (host, url_hash),
             INDEX idx_host_recent (host, last_seen_at),
-            INDEX idx_host_template (host, template(128))
+            INDEX idx_host_template (host, template(128)),
+            INDEX idx_last_seen (last_seen_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """,
     ),
@@ -740,6 +746,7 @@ async def ensure_schema(pool: Any) -> list[str]:
     # column (e.g. jobs.owner_id) finds it.
     await _apply_column_migrations(pool)
     await _apply_index_migrations(pool)
+    await _warn_missing_hand_built_indexes(pool)
     return created
 
 
@@ -785,6 +792,67 @@ async def _apply_index_migrations(pool: Any) -> None:
                     log.warning(
                         "index migration %s.%s failed: %s", table, name, e,
                     )
+
+
+# ---------------------------------------------------------------------------
+# Indexes that are checked at startup but never built there
+# ---------------------------------------------------------------------------
+#
+# ``_REQUIRED_INDEXES`` builds whatever is missing, from inside every hub's
+# startup. That is the wrong tool for a table where the build is long: the hub
+# would sit in ``ensure_schema`` for the whole of it, and the start and end of
+# an online ALTER take the table's metadata lock, which queues every other
+# statement on the table behind whatever long query happens to be running.
+#
+# ``host_url_history`` is that table -- 91M rows / 24 GB on prod, where
+# ``idx_last_seen`` took 6.5 minutes to build by hand on 2026-12-03 (and needed
+# 18 hub scans killed to get its final lock). Without the index
+# ``host_template_changed_pairs`` is a full scan, 130-156 s per hub.
+#
+# So an index listed here is in the CREATE TABLE above (a new database gets it
+# for free) and is only REPORTED when an existing table lacks it -- e.g. a
+# database restored from a dump taken before the index existed. Each entry is
+# (table, index_name, "(col, col, ...)").
+
+_HAND_BUILT_INDEXES: list[tuple[str, str, str]] = [
+    ("host_url_history", "idx_last_seen", "(last_seen_at)"),
+]
+
+
+async def _warn_missing_hand_built_indexes(pool: Any) -> list[tuple[str, str]]:
+    """Log a warning, with the statement to run, for each index in
+    ``_HAND_BUILT_INDEXES`` the live schema lacks. Read-only: one
+    ``information_schema`` lookup per entry, no DDL. Returns the missing
+    ``(table, index_name)`` pairs. Never raises -- a failed check must not
+    keep a hub from starting."""
+    missing: list[tuple[str, str]] = []
+    try:
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                for table, name, cols in _HAND_BUILT_INDEXES:
+                    try:
+                        await cur.execute(
+                            "SELECT 1 FROM information_schema.statistics "
+                            "WHERE table_schema = DATABASE() AND table_name = %s "
+                            "AND index_name = %s LIMIT 1",
+                            (table, name),
+                        )
+                        if await cur.fetchone():
+                            continue
+                    except Exception as e:
+                        log.warning("index check %s.%s failed: %s", table, name, e)
+                        continue
+                    missing.append((table, name))
+                    log.warning(
+                        "index %s.%s is MISSING and is not built at startup "
+                        "(large table). Queries that rely on it fall back to a "
+                        "full scan. Build it by hand, off-peak: ALTER TABLE "
+                        "`%s` ADD INDEX `%s` %s, ALGORITHM=INPLACE, LOCK=NONE",
+                        table, name, table, name, cols,
+                    )
+    except Exception as e:
+        log.warning("index check skipped: %s: %s", type(e).__name__, e)
+    return missing
 
 
 # ---------------------------------------------------------------------------
