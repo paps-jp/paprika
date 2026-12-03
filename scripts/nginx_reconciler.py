@@ -69,6 +69,7 @@ DROP_STREAK = int(os.environ.get("RECONCILER_DROP_STREAK", "3"))
 RESCUE_STREAK = int(os.environ.get("RECONCILER_RESCUE_STREAK", "2"))
 
 _HUB_INDEX_KEY = "paprika:hubs:index"  # ZSET of every hub_id ever seen (_hubs.py)
+_HUB_KEY_PREFIX = "paprika:hubs:"  # + hub_id -> that hub's presence row (_hubs.py)
 _HUB_ID_OCTET = re.compile(r"^hub-(\d{1,3})$")
 _BLK_HUBS = re.compile(r"upstream hubs \{.*?\n    \}", re.DOTALL)
 _BLK_STICKY = re.compile(r"upstream hubs_sticky \{.*?\n    \}", re.DOTALL)
@@ -79,35 +80,63 @@ def _log(msg: str) -> None:
     print(f"reconciler: {msg}", flush=True)
 
 
+def _presence_rows(r) -> "list[dict] | None":
+    """Presence rows of the hubs that are alive in Redis right now.
+
+    Two commands, whatever the size of the keyspace: the hub_ids come from the
+    ``paprika:hubs:index`` ZSET and their rows from one MGET.
+
+    This used to be ``SCAN MATCH paprika:hubs:*`` -- a walk over EVERY key in
+    Redis to find about twenty. Redis runs one command at a time, so that walk
+    is paid for by every hub: on 2026-12-03 the keyspace held 1.06M keys, one
+    pass was ~5,300 SCAN calls, this loop ran one every 20 s, and SCAN was 70%
+    of all the time Redis spent executing commands (264 calls/s, around the
+    clock). The index has existed all along; ``indexed_ips`` already reads it.
+
+    A hub writes its row first and its index entry second (_hubs.py,
+    ``_heartbeat_once``), both on every heartbeat, so a row without an index
+    entry lasts milliseconds on a hub's very first beat and is picked up on the
+    next tick.
+
+    Returns None on a Redis error (the caller then leaves the config
+    untouched); an empty list when Redis is reachable but no hub is alive.
+    """
+    try:
+        hub_ids = [
+            m.decode() if isinstance(m, bytes) else str(m)
+            for m in r.zrange(_HUB_INDEX_KEY, 0, -1)
+        ]
+        raws = r.mget([_HUB_KEY_PREFIX + h for h in hub_ids]) if hub_ids else []
+    except Exception as exc:
+        _log(f"redis presence read failed: {exc}")
+        return None
+    now = time.time()
+    rows: list[dict] = []
+    for hub_id, raw in zip(hub_ids, raws):
+        if not raw:
+            continue  # in the index, row expired -> not alive
+        try:
+            row = json.loads(raw)
+            if now - float(row.get("ts") or 0) > HUB_TTL_S:
+                continue  # stale presence -> treat as gone
+        except Exception:
+            continue
+        row.setdefault("hub_id", hub_id)
+        rows.append(row)
+    return rows
+
+
 def registered_ips(r) -> "set[str] | None":
     """De-duped backend IPs for hubs alive in the Redis presence registry.
 
     Returns None on a Redis error (caller then leaves the config untouched);
     an empty set when Redis is reachable but reports no live hubs.
     """
-    now = time.time()
-    ips: set[str] = set()
-    try:
-        keys = list(r.scan_iter(match="paprika:hubs:*", count=200))
-    except Exception as exc:
-        _log(f"redis scan failed: {exc}")
+    rows = _presence_rows(r)
+    if rows is None:
         return None
-    for key in keys:
-        k = key.decode() if isinstance(key, bytes) else str(key)
-        if k.endswith(":index"):
-            continue
-        try:
-            raw = r.get(k)
-        except Exception:
-            continue
-        if not raw:
-            continue
-        try:
-            row = json.loads(raw)
-        except Exception:
-            continue
-        if now - float(row.get("ts") or 0) > HUB_TTL_S:
-            continue  # stale presence -> treat as gone
+    ips: set[str] = set()
+    for row in rows:
         ip = row.get("ip")
         if not ip:
             m = _HUB_ID_OCTET.match(str(row.get("hub_id") or ""))
